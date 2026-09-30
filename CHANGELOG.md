@@ -2,6 +2,7 @@
 
 ## v0.1.7
 
+- Skip Codex rollouts removed during sync without crashing; exclude missing files from local size reports and keep remote copies available for pull.
 - Abort Codex uploads with a visible error when a rollout's retained compacted tail does not match its `.pretrim.bak`; backups are never modified and automatic Codex trimming remains disabled.
 - Keep applying `--target-dir` on repeated remote-only Codex pulls when an earlier downloaded rollout is indexed locally but no Git clone exists.
 - Stop automatically trimming Codex rollouts during sync because encrypted compaction state restores model context but not the visible pre-compaction transcript on another machine.

@@ -1134,6 +1134,102 @@ class TestCodexSupport:
         assert remote_name in remote_files
         assert json.loads(remote_files[remote_name]["content"].splitlines()[0])["payload"]["id"] == "019e-push"
 
+    @pytest.mark.parametrize("flags", [
+        ["--push", "--dry-run", "-v"], ["--push"],
+        ["--pull", "--dry-run", "-v"], ["--dry-run", "-v"],
+    ])
+    def test_codex_run_sync_skips_rollout_removed_after_discovery(
+        self, tmp_path, monkeypatch, flags,
+    ):
+        import sync_claude_history as sync
+
+        repo = self._git_repo(tmp_path)
+        codex_home = tmp_path / ".codex"
+        missing = self._codex_rollout(codex_home, repo, session_id="019e-missing")
+        healthy = missing.with_name(missing.name.replace("019e-missing", "019e-healthy"))
+        healthy.write_text(missing.read_text().replace("019e-missing", "019e-healthy"))
+        monkeypatch.setattr(sync, "CODEX_HOME", codex_home)
+        monkeypatch.setattr(sync, "CLAUDE_PROJECTS_DIR", tmp_path / "empty-claude")
+        drive = self._patch_fake_drive(monkeypatch, sync)
+        url_key = sync.normalize_git_url("git@github.com:org/repo.git")
+        repo_id = drive.get_or_create_folder(None, url_key)
+        drive.folders[repo_id]["description"] = "git@github.com:org/repo.git"
+        folder_id = drive.get_or_create_folder(None, "src", repo_id)
+        remote_name = sync.codex_remote_name_from_local(missing.name)
+        drive.put_file(folder_id, remote_name, missing.read_bytes())
+        remote_before = dict(drive.folders[folder_id]["files"][remote_name])
+        original_index = sync.build_codex_index
+
+        def discover_then_remove():
+            index = original_index()
+            missing.unlink()
+            return index
+
+        monkeypatch.setattr(sync, "build_codex_index", discover_then_remove)
+        out = run_sync(flags, drive, drive.root_id)
+
+        check_format(out)
+        assert "Done." in out
+        assert re.search(r"\[codex\] src\s+1 local", out)
+        assert f"({sync.format_size(healthy.stat().st_size)})" in out
+        assert "╰─ 019e-mis" not in out
+        assert drive.folders[folder_id]["files"][remote_name] == remote_before
+        if "--push" in flags:
+            assert "1 pushed" in out or "would push 1" in out
+        else:
+            assert "would pull 1" in out
+
+    @pytest.mark.parametrize("stage", ["hash", "upload"])
+    @pytest.mark.parametrize("push_only", [True, False])
+    def test_codex_sync_handles_rollout_removed_during_transfer(
+        self, tmp_path, monkeypatch, capsys, stage, push_only,
+    ):
+        import sync_claude_history as sync
+
+        repo = self._git_repo(tmp_path)
+        codex_home = tmp_path / ".codex"
+        missing = self._codex_rollout(
+            codex_home, repo, session_id="01a058d1-358d-7830-aeaa-d63f2c648f7f",
+        )
+        healthy = missing.with_name(missing.name.replace("01a058d1", "01a058d2"))
+        healthy.write_text(missing.read_text().replace("01a058d1", "01a058d2"))
+        monkeypatch.setattr(sync, "CODEX_HOME", codex_home)
+        drive = self._patch_fake_drive(monkeypatch, sync)
+        folder_id = drive.get_or_create_folder(None, "src")
+        remote_name = sync.codex_remote_name_from_local(missing.name)
+        content = missing.read_bytes()
+        drive.put_file(folder_id, remote_name, content, modified_time="2020-01-01T00:00:00Z")
+        missing.write_bytes(content + b"\n")  # Differing bytes force the upload path.
+        entries = next(iter(sync.build_codex_index().values()))
+        if stage == "hash":
+            original_hash = sync.local_file_md5
+
+            def remove_before_hash(path):
+                if path == missing and path.exists():
+                    path.unlink()
+                return original_hash(path)
+
+            monkeypatch.setattr(sync, "local_file_md5", remove_before_hash)
+        else:
+            def remove_before_upload(filename):
+                if filename == str(missing):
+                    missing.unlink()
+                return self._FakeMedia(filename)
+
+            monkeypatch.setattr(sync, "MediaFileUpload", remove_before_upload)
+
+        args = _parse_args(["--push"] if push_only else [])
+        result = sync.sync_codex_files(drive, folder_id, entries, args)
+
+        assert result == (1, 0 if push_only else 1, 0)
+        out = capsys.readouterr().out
+        check_format(out)
+        assert f"[codex SKIP MISSING] {missing.name}" in out
+        assert drive.folders[folder_id]["files"][remote_name]["content"] == content
+        assert sync.codex_remote_name_from_local(healthy.name) in drive.folders[folder_id]["files"]
+        if not push_only:
+            assert missing.read_bytes() == content
+
     def test_codex_run_sync_pulls_remote_rollout_and_indexes_it(self, tmp_path, monkeypatch):
         import sync_claude_history as sync
 

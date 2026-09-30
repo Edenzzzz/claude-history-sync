@@ -2790,6 +2790,25 @@ def sync_memory(service, folder_id, local_dir: Path, args, indent="    ",
     return pushed, pulled
 
 
+def _codex_entry_sizes(entries: list[dict], chat_filters=None) -> tuple[list[dict], dict]:
+    """Snapshot report sizes, excluding rollouts removed since discovery."""
+    present = []
+    sizes = {}
+    for entry in entries:
+        path = entry["path"]
+        if chat_filters and not codex_name_matches_chat_filters(
+            path.name, chat_filters, title=entry.get("title"),
+            session_id=entry.get("session_id"),
+        ):
+            continue
+        try:
+            sizes[path] = path.stat().st_size
+        except FileNotFoundError:
+            continue
+        present.append(entry)
+    return present, sizes
+
+
 def sync_codex_files(service, folder_id, entries: list[dict], args, git_root=None,
                      rel_path=".", indent="    ", remote_files=None,
                      require_remote_prefix=True, local_cwd_override=None):
@@ -2819,6 +2838,11 @@ def sync_codex_files(service, folder_id, entries: list[dict], args, git_root=Non
             fname, chat_filters, title=entry.get("title"),
             session_id=entry.get("session_id")
         ):
+            continue
+        try:
+            entry["path"].stat()
+        except FileNotFoundError:
+            print(f"{indent}[codex SKIP MISSING] {fname}")
             continue
         by_name[fname] = entry
 
@@ -2854,11 +2878,32 @@ def sync_codex_files(service, folder_id, entries: list[dict], args, git_root=Non
             pass
     titles_changed = False
 
-    for fname, entry in by_name.items():
+    def upload_rollout(local_path, remote_id=None, remote_name=None):
+        try:
+            media = MediaFileUpload(str(local_path))
+            body = {"modifiedTime": mtime_rfc3339(local_path)}
+            if remote_id:
+                service.files().update(
+                    fileId=remote_id, media_body=media, body=body,
+                ).execute()
+            else:
+                body.update({"name": remote_name, "parents": [folder_id]})
+                service.files().create(body=body, media_body=media).execute()
+        except FileNotFoundError:
+            print(f"{indent}[codex SKIP MISSING] {local_path.name}")
+            return False
+        return True
+
+    for fname, entry in list(by_name.items()):
         local_path = entry["path"]
-        local_md5 = local_file_md5(local_path)
-        local_mtime = local_path.stat().st_mtime
-        local_size = local_path.stat().st_size
+        try:
+            local_md5 = local_file_md5(local_path)
+            local_stat = local_path.stat()
+        except FileNotFoundError:
+            print(f"{indent}[codex SKIP MISSING] {fname}")
+            del by_name[fname]
+            continue
+        local_mtime = local_stat.st_mtime
 
         sid = entry.get("session_id", "")
         title = entry.get("title")
@@ -2882,12 +2927,9 @@ def sync_codex_files(service, folder_id, entries: list[dict], args, git_root=Non
                 and local_is_newer
             )
             if should_push:
-                if not args.dry_run:
-                    media = MediaFileUpload(str(local_path))
-                    service.files().update(
-                        fileId=remote["id"], media_body=media,
-                        body={"modifiedTime": mtime_rfc3339(local_path)},
-                    ).execute()
+                if not args.dry_run and not upload_rollout(local_path, remote_id=remote["id"]):
+                    del by_name[fname]
+                    continue
                 pushed += 1
             elif remote_is_newer and not args.push_only:
                 if not args.dry_run:
@@ -2907,13 +2949,9 @@ def sync_codex_files(service, folder_id, entries: list[dict], args, git_root=Non
                 skipped += 1
         elif not args.pull_only:
             remote_name = codex_remote_name_from_local(fname) if require_remote_prefix else fname
-            if not args.dry_run:
-                media = MediaFileUpload(str(local_path))
-                service.files().create(
-                    body={"name": remote_name, "parents": [folder_id],
-                          "modifiedTime": mtime_rfc3339(local_path)},
-                    media_body=media,
-                ).execute()
+            if not args.dry_run and not upload_rollout(local_path, remote_name=remote_name):
+                del by_name[fname]
+                continue
             pushed += 1
 
     if not args.push_only:
@@ -2931,28 +2969,27 @@ def sync_codex_files(service, folder_id, entries: list[dict], args, git_root=Non
             remote_mtime = datetime.fromisoformat(
                 remote["modifiedTime"].replace("Z", "+00:00")
             ).timestamp()
-            if local_path.exists():
+            try:
                 local_md5 = local_file_md5(local_path)
+                local_stat = local_path.stat()
+            except FileNotFoundError:
+                local_stat = None
+            if local_stat is not None:
                 if local_md5 == remote.get("md5Checksum", ""):
                     skipped += 1
                     continue
 
-                local_mtime = local_path.stat().st_mtime
-                local_size = local_path.stat().st_size
+                local_mtime = local_stat.st_mtime
                 local_is_newer = local_mtime > remote_mtime
                 remote_is_newer = remote_mtime > local_mtime
                 if (not args.pull_only
                         and local_is_newer):
-                    if not args.dry_run:
-                        media = MediaFileUpload(str(local_path))
-                        service.files().update(
-                            fileId=remote["id"], media_body=media,
-                            body={"modifiedTime": mtime_rfc3339(local_path)},
-                        ).execute()
-                    pushed += 1
-                    continue
+                    if args.dry_run or upload_rollout(local_path, remote_id=remote["id"]):
+                        pushed += 1
+                        continue
+                    local_stat = None
 
-                if not remote_is_newer or args.push_only:
+                if local_stat is not None and (not remote_is_newer or args.push_only):
                     skipped += 1
                     continue
 
@@ -3039,15 +3076,9 @@ def sync_codex_push(service, root_folder_id, codex_git_projects: dict, args) -> 
             if not subfolder_id:
                 subfolder_id = get_or_create_folder(service, sf_name, repo_folder_id)
             remote_sub_files = list_remote_files(service, subfolder_id)
-            filtered_entries = [
-                e for e in rel_entries
-                if not chat_filters or codex_name_matches_chat_filters(
-                    e["path"].name, chat_filters, title=e.get("title"),
-                    session_id=e.get("session_id")
-                )
-            ]
+            filtered_entries, entry_sizes = _codex_entry_sizes(rel_entries, chat_filters)
             local_count = len(filtered_entries)
-            local_size = sum(e["path"].stat().st_size for e in filtered_entries)
+            local_size = sum(entry_sizes.values())
             remote_count = sum(1 for k in remote_sub_files if is_codex_remote_file(k))
             remote_size = sum(
                 int(f.get("size", 0)) for k, f in remote_sub_files.items()
@@ -3062,7 +3093,7 @@ def sync_codex_push(service, root_folder_id, codex_git_projects: dict, args) -> 
                 slug = codex_group_slug(entry.get("title"))
                 groups.setdefault(slug, []).append(entry)
             for slug, group_entries in sorted(groups.items(), key=lambda kv: -len(kv[1])):
-                g_size = sum(e["path"].stat().st_size for e in group_entries)
+                g_size = sum(entry_sizes[e["path"]] for e in group_entries)
                 g_title = group_entries[0].get("title") or "(untitled)"
                 g_title_short = g_title.strip().split("\n")[0][:40]
                 sid = group_entries[0].get("session_id", "")[:8]
@@ -3265,15 +3296,9 @@ def sync_codex_pull(service, root_folder_id, codex_git_projects: dict, args,
         for (rel_path, entries, codex_remote_files, pushed, pulled, skipped) in record_results:
             remote_count = len(codex_remote_files)
             remote_size = sum(int(f.get("size", 0)) for f in codex_remote_files.values())
-            filtered_entries = [
-                e for e in entries
-                if not chat_filters or codex_name_matches_chat_filters(
-                    e["path"].name, chat_filters, title=e.get("title"),
-                    session_id=e.get("session_id")
-                )
-            ]
+            filtered_entries, entry_sizes = _codex_entry_sizes(entries, chat_filters)
             local_count = len(filtered_entries)
-            local_size = sum(e["path"].stat().st_size for e in filtered_entries)
+            local_size = sum(entry_sizes.values())
             if not local_count and not remote_count:
                 continue
             label = "." if rel_path == "." else rel_path
@@ -3284,7 +3309,7 @@ def sync_codex_pull(service, root_folder_id, codex_git_projects: dict, args,
                     slug = codex_group_slug(entry.get("title"))
                     groups.setdefault(slug, []).append(entry)
                 for slug, group_entries in sorted(groups.items(), key=lambda kv: -len(kv[1])):
-                    g_size = sum(e["path"].stat().st_size for e in group_entries)
+                    g_size = sum(entry_sizes[e["path"]] for e in group_entries)
                     g_title = group_entries[0].get("title") or "(untitled)"
                     g_title_short = g_title.strip().split("\n")[0][:40]
                     sid = group_entries[0].get("session_id", "")[:8]

@@ -45,6 +45,8 @@ Conversations are organized by **git remote URL**, so they follow the repo — n
 
  🗑️ Empty conversations (immediate exit, `/resume` only) are automatically skipped.
 
+Codex rollout files that disappear during sync are skipped with `[codex SKIP MISSING]`, and missing files are excluded from local counts and sizes. Remote copies remain available for pull.
+
  🔍 **Cross-machine matching**: When a conversation was created on a different machine (different local path), the script scans repos in the **parent directory** of `claude-history-sync` to find matching git remotes. **Clone this repo next to your other repos** for automatic discovery.
 
 ## 🔧 Setup (one-time)
